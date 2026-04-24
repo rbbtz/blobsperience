@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Blob</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    background: hsl(34, 8%, 47%);
+    cursor: crosshair;
+  }
+
+  .stage {
+    position: fixed;
+    inset: 0;
+    filter: url(#goo);
+    -webkit-filter: url(#goo);
+  }
+
+  .shape {
+    position: absolute;
+    top: 0;
+    left: 0;
+    will-change: transform, width, height, border-radius, opacity;
+    transition: border-radius 3s cubic-bezier(.45,.05,.55,.95);
+  }
+
+  .filter-svg {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+  }
+</style>
+</head>
+<body>
+
+<svg class="filter-svg" xmlns="http://www.w3.org/2000/svg" version="1.1">
+  <defs>
+    <filter id="goo">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="12" result="blur" />
+      <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 20 -10" />
+    </filter>
+  </defs>
+</svg>
+
+<div class="stage" id="stage"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  const stage = document.getElementById('stage');
+
+  let W = window.innerWidth;
+  let H = window.innerHeight;
+
+  // density scales with area — side-tab-sized viewports get packed, huge monitors
+  // get proportionally more blobs so the scene stays as dynamic as in a cramped space.
+  // cap generously but not infinitely so 4K displays don't thrash.
+  function computeBaseCount() {
+    const area = window.innerWidth * window.innerHeight;
+    return Math.max(9, Math.min(42, Math.round(area / 65000)));
+  }
+  let baseCount = computeBaseCount();
+
+  // ---------- palette: tight periwinkle band — slightly cool → slightly warm ----------
+  // original periwinkle #6b6bcc sits near hue 240. stay within ~228..264 for a restrained,
+  // sophisticated range — blobs read as variations on the same color, never "rainbow".
+  const PALETTE_HUES    = [228, 236, 244, 252, 262];
+  const PALETTE_WEIGHTS = [  2,   3,   4,   3,   2];
+  const PALETTE_TOTAL = PALETTE_WEIGHTS.reduce(function (a, b) { return a + b; }, 0);
+
+  function pickHue() {
+    let r = Math.random() * PALETTE_TOTAL;
+    for (let i = 0; i < PALETTE_HUES.length; i++) {
+      r -= PALETTE_WEIGHTS[i];
+      if (r <= 0) return PALETTE_HUES[i] + (Math.random() - 0.5) * 6; // ±3° jitter, tight
+    }
+    return PALETTE_HUES[2];
+  }
+
+  function wrapHue(h) { return ((h % 360) + 360) % 360; }
+  function shortestHueDelta(from, to) {
+    return (((to - from) % 360) + 540) % 360 - 180;
+  }
+
+  function hueToBg(h) {
+    h = wrapHue(h);
+    // radial gradient gives an inner-highlight feel that survives the goo filter
+    // — light warm top-left, saturated mid, deeper rim
+    const light = 'hsl(' + h + ', 62%, 72%)';
+    const mid   = 'hsl(' + h + ', 54%, 56%)';
+    const dark  = 'hsl(' + h + ', 48%, 42%)';
+    return 'radial-gradient(circle at 32% 30%, ' + light + ' 0%, ' + mid + ' 55%, ' + dark + ' 100%)';
+  }
+
+  // always-curvy border-radius: each corner 40–60% → never a sharp angle
+  function curvyRadius() {
+    const r = function () { return (40 + Math.random() * 20).toFixed(1); };
+    return r() + '% ' + r() + '% ' + r() + '% ' + r() + '% / ' +
+           r() + '% ' + r() + '% ' + r() + '% ' + r() + '%';
+  }
+
+  // ---------- size tiers + life-cycle thresholds ----------
+  const MIN_SIZE   = 6;
+  const MAX_SIZE   = 490;
+  const SPLIT_SIZE = 380;
+  const DEATH_SIZE = 7;
+  const HARD_CAP   = 90;
+
+  function pickInitialSize() {
+    const roll = Math.random();
+    if (roll < 0.15) return  8  + Math.random() * 14;   // tiny:      8..22
+    if (roll < 0.35) return 35  + Math.random() * 40;   // small:     35..75
+    if (roll < 0.62) return 90  + Math.random() * 65;   // medium:    90..155
+    if (roll < 0.80) return 170 + Math.random() * 70;   // large:     170..240
+    if (roll < 0.92) return 260 + Math.random() * 75;   // giant:     260..335
+    return 370 + Math.random() * 100;                   // colossal:  370..470
+  }
+
+  // ---------- blob factory ----------
+  const shapes = [];
+  let nextId = 0;
+
+  function createShape(opts) {
+    opts = opts || {};
+    const size       = opts.size       !== undefined ? opts.size       : pickInitialSize();
+    const targetSize = opts.targetSize !== undefined ? opts.targetSize : size;
+    const aspect     = opts.aspect     !== undefined ? opts.aspect     : (0.82 + Math.random() * 0.36);
+    const hue        = opts.hue        !== undefined ? opts.hue        : pickHue();
+    const alpha      = opts.alpha      !== undefined ? opts.alpha      : 1;
+    const state      = opts.state      || 'alive';
+
+    const width  = size * (aspect > 1 ? aspect : 1);
+    const height = size * (aspect < 1 ? 1 / aspect : 1);
+
+    const el = document.createElement('div');
+    el.className = 'shape';
+    el.style.width  = width  + 'px';
+    el.style.height = height + 'px';
+    el.style.borderRadius = curvyRadius();
+    el.style.background = hueToBg(hue);
+    el.style.opacity = alpha;
+    stage.appendChild(el);
+
+    const angle = opts.angle !== undefined ? opts.angle : Math.random() * Math.PI * 2;
+    const baseSpeed = 0.28 + Math.random() * 0.32;
+    const vx = opts.vx !== undefined ? opts.vx : Math.cos(angle) * baseSpeed;
+    const vy = opts.vy !== undefined ? opts.vy : Math.sin(angle) * baseSpeed;
+
+    const b = {
+      id: nextId++,
+      el: el,
+      size: size, targetSize: targetSize,
+      aspect: aspect,
+      w: width, h: height,
+      hw: width / 2, hh: height / 2,
+      r: (width + height) / 4,
+      cx: opts.cx !== undefined ? opts.cx : width / 2 + Math.random() * Math.max(1, W - width),
+      cy: opts.cy !== undefined ? opts.cy : height / 2 + Math.random() * Math.max(1, H - height),
+      vx: vx, vy: vy,
+      baseSpeed: baseSpeed,
+      hue: hue,
+      renderedHue: hue,
+      alpha: alpha,
+      state: state,       // 'alive' | 'spawning' | 'dying'
+      age: 0,
+      smallFrames: 0,
+      breathPhase: Math.random() * Math.PI * 2,
+      breathRate:  0.0009 + Math.random() * 0.0014
+    };
+    shapes.push(b);
+    return b;
+  }
+
+  function removeShape(b) {
+    if (b.el && b.el.parentNode) b.el.parentNode.removeChild(b.el);
+    const idx = shapes.indexOf(b);
+    if (idx >= 0) shapes.splice(idx, 1);
+  }
+
+  // ---------- life-cycle events ----------
+  function splitBlob(b) {
+    if (b.state !== 'alive') return;
+    if (b.size < MIN_SIZE * 2) return;
+    if (shapes.length >= HARD_CAP) return;
+    const newSize = b.size * 0.64;
+
+    const origVx = b.vx, origVy = b.vy;
+    const splitAngle = Math.random() * Math.PI * 2;
+    const pop = 1.4;
+    const pnx = Math.cos(splitAngle), pny = Math.sin(splitAngle);
+
+    // parent: shrinks, gets shoved one way
+    b.size = newSize;
+    b.targetSize = newSize;
+    b.vx = origVx + pnx * pop;
+    b.vy = origVy + pny * pop;
+
+    // sibling: mirrored direction, slight hue variance
+    createShape({
+      size: newSize,
+      targetSize: newSize,
+      aspect: 0.82 + Math.random() * 0.36,
+      cx: b.cx - pnx * 10,
+      cy: b.cy - pny * 10,
+      hue: b.hue + (Math.random() - 0.5) * 8,
+      vx: origVx - pnx * pop,
+      vy: origVy - pny * pop,
+      alpha: 1,
+      state: 'alive'
+    });
+  }
+
+  function spawnEdgeBlob() {
+    if (shapes.length >= HARD_CAP) return;
+    const side = Math.floor(Math.random() * 4);
+    const finalSize = 55 + Math.random() * 55;
+    const aspect = 0.82 + Math.random() * 0.36;
+    const m = 35;
+    const s = 0.35;
+    let cx, cy, vx, vy;
+    if (side === 0)      { cx = Math.random() * W; cy = m;               vx = (Math.random()-0.5)*s; vy =  s*(0.5+Math.random()); }
+    else if (side === 1) { cx = W - m;             cy = Math.random()*H; vx = -s*(0.5+Math.random()); vy = (Math.random()-0.5)*s; }
+    else if (side === 2) { cx = Math.random() * W; cy = H - m;           vx = (Math.random()-0.5)*s; vy = -s*(0.5+Math.random()); }
+    else                 { cx = m;                 cy = Math.random()*H; vx =  s*(0.5+Math.random()); vy = (Math.random()-0.5)*s; }
+    createShape({
+      size: finalSize * 0.15,
+      targetSize: finalSize,
+      aspect: aspect,
+      cx: cx, cy: cy, vx: vx, vy: vy,
+      alpha: 0,
+      state: 'spawning'
+    });
+  }
+
+  function spawnTinyAt(x, y, dvx, dvy) {
+    if (shapes.length >= HARD_CAP) return;
+    // wider variety in paint size — sometimes dust, sometimes proper-sized droplets
+    const finalSize = 18 + Math.random() * 55;       // 18..73
+    const aspect = 0.82 + Math.random() * 0.36;
+    let vx, vy;
+    if (dvx !== undefined && dvy !== undefined) {
+      // inherit some of the drag-gesture velocity so painted blobs spray along the motion
+      vx = dvx * 0.35 + (Math.random() - 0.5) * 0.3;
+      vy = dvy * 0.35 + (Math.random() - 0.5) * 0.3;
+    } else {
+      const angle = Math.random() * Math.PI * 2;
+      const sp = 0.3 + Math.random() * 0.4;
+      vx = Math.cos(angle) * sp;
+      vy = Math.sin(angle) * sp;
+    }
+    createShape({
+      size: finalSize * 0.2,
+      targetSize: finalSize,
+      aspect: aspect,
+      cx: x, cy: y,
+      vx: vx, vy: vy,
+      alpha: 0,
+      state: 'spawning'
+    });
+  }
+
+  // ---------- initial population ----------
+  for (let i = 0; i < baseCount; i++) createShape();
+
+  // ---------- wobble: reshuffle curvy radii so the morph feels jelly-alive ----------
+  function wobble() {
+    for (let i = 0; i < shapes.length; i++) {
+      if (shapes[i].state === 'dying') continue;
+      if (Math.random() < 0.7) {
+        shapes[i].el.style.borderRadius = curvyRadius();
+      }
+    }
+  }
+  setInterval(wobble, 2400);
+
+  // ---------- interaction state ----------
+  let mouseX = -9999, mouseY = -9999;
+  let mouseActive = false;
+
+  // pointer-down / drag detection (left button)
+  let downActive = false;
+  let downX = 0, downY = 0;
+  let pointerMoved = false;
+  let lastPaintX = 0, lastPaintY = 0;
+  let prevMoveX = 0, prevMoveY = 0, prevMoveT = 0;
+  const DRAG_THRESHOLD = 9;
+  const PAINT_SPACING  = 28;
+
+  window.addEventListener('mousemove', function (e) {
+    mouseX = e.clientX; mouseY = e.clientY; mouseActive = true;
+
+    if (downActive) {
+      const dx = e.clientX - downX;
+      const dy = e.clientY - downY;
+
+      // compute momentary drag velocity for inheritance on painted blobs
+      const now = performance.now();
+      let dvx = 0, dvy = 0;
+      if (prevMoveT) {
+        const dt = Math.max(1, now - prevMoveT);
+        dvx = (e.clientX - prevMoveX) / dt * 16; // ~px/frame @ 60fps
+        dvy = (e.clientY - prevMoveY) / dt * 16;
+      }
+      prevMoveX = e.clientX; prevMoveY = e.clientY; prevMoveT = now;
+
+      if (!pointerMoved && Math.hypot(dx, dy) > DRAG_THRESHOLD) {
+        pointerMoved = true;
+        lastPaintX = e.clientX; lastPaintY = e.clientY;
+        spawnTinyAt(e.clientX, e.clientY, dvx, dvy);
+      } else if (pointerMoved) {
+        const px = e.clientX - lastPaintX;
+        const py = e.clientY - lastPaintY;
+        if (Math.hypot(px, py) > PAINT_SPACING) {
+          spawnTinyAt(e.clientX, e.clientY, dvx, dvy);
+          lastPaintX = e.clientX; lastPaintY = e.clientY;
+        }
+      }
+    }
+  });
+
+  window.addEventListener('mouseleave', function () {
+    mouseActive = false; mouseX = -9999; mouseY = -9999;
+    // if user releases the button outside the window, mouseup may never fire here — reset
+    downActive = false;
+  });
+
+  window.addEventListener('mousedown', function (e) {
+    if (e.button !== 0) return; // only left-button participates in click/drag
+    downActive = true;
+    downX = e.clientX; downY = e.clientY;
+    pointerMoved = false;
+    prevMoveT = 0;
+  });
+
+  window.addEventListener('mouseup', function (e) {
+    if (e.button !== 0) return;
+    // a tap that didn't drag → fire shockwave
+    if (downActive && !pointerMoved) {
+      shockwave(downX, downY);
+    }
+    downActive = false;
+  });
+
+  // right-click → split nearest blob to cursor (mitosis on demand)
+  window.addEventListener('contextmenu', function (e) {
+    e.preventDefault();
+    let nearest = null, nearestDist = 200;
+    for (let i = 0; i < shapes.length; i++) {
+      const b = shapes[i];
+      if (b.state !== 'alive') continue;
+      if (b.size < MIN_SIZE * 2) continue;
+      const d = Math.hypot(b.cx - e.clientX, b.cy - e.clientY);
+      if (d < nearestDist) { nearestDist = d; nearest = b; }
+    }
+    if (nearest) splitBlob(nearest);
+  });
+
+  function shockwave(px, py) {
+    for (let i = 0; i < shapes.length; i++) {
+      const b = shapes[i];
+      if (b.state === 'dying') continue;
+      const dx = b.cx - px;
+      const dy = b.cy - py;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const radius = 450;
+      if (dist < radius) {
+        const force = (1 - dist / radius) * 7;
+        b.vx += (dx / dist) * force;
+        b.vy += (dy / dist) * force;
+      }
+    }
+  }
+
+  // ---------- touch mirror ----------
+  let touchDown = false, touchX = 0, touchY = 0, touchMoved = false;
+  let tLastX = 0, tLastY = 0, tPrevX = 0, tPrevY = 0, tPrevT = 0;
+  window.addEventListener('touchstart', function (e) {
+    if (!e.touches[0]) return;
+    touchDown = true;
+    touchX = e.touches[0].clientX; touchY = e.touches[0].clientY;
+    touchMoved = false;
+    tPrevT = 0;
+  }, { passive: true });
+  window.addEventListener('touchmove', function (e) {
+    if (!touchDown || !e.touches[0]) return;
+    const x = e.touches[0].clientX, y = e.touches[0].clientY;
+    const dx = x - touchX, dy = y - touchY;
+
+    const now = performance.now();
+    let dvx = 0, dvy = 0;
+    if (tPrevT) {
+      const dt = Math.max(1, now - tPrevT);
+      dvx = (x - tPrevX) / dt * 16;
+      dvy = (y - tPrevY) / dt * 16;
+    }
+    tPrevX = x; tPrevY = y; tPrevT = now;
+
+    if (!touchMoved && Math.hypot(dx, dy) > DRAG_THRESHOLD) {
+      touchMoved = true;
+      tLastX = x; tLastY = y;
+      spawnTinyAt(x, y, dvx, dvy);
+    } else if (touchMoved) {
+      const px = x - tLastX, py = y - tLastY;
+      if (Math.hypot(px, py) > PAINT_SPACING) {
+        spawnTinyAt(x, y, dvx, dvy);
+        tLastX = x; tLastY = y;
+      }
+    }
+  }, { passive: true });
+  window.addEventListener('touchend', function () {
+    if (touchDown && !touchMoved) shockwave(touchX, touchY);
+    touchDown = false;
+  }, { passive: true });
+
+  window.addEventListener('resize', function () {
+    W = window.innerWidth; H = window.innerHeight;
+    baseCount = computeBaseCount();   // population top-up in animate() will ease toward new target
+  });
+
+  // ---------- ambient flow field (procedural, no noise lib needed) ----------
+  function flowAngle(x, y, t) {
+    const s = 0.0018;
+    return Math.sin(x * s + t * 0.00035) * 2.0
+         + Math.cos(y * s * 1.25 - t * 0.00042) * 1.75
+         + Math.sin((x + y) * s * 0.55 + t * 0.00022) * 0.85;
+  }
+
+  // ---------- slow background drift ----------
+  function driftBg(t) {
+    const h = 33 + Math.sin(t * 0.00009) * 6;         // 27..39 (warm gray range)
+    const l = 47 + Math.sin(t * 0.00013 + 1.3) * 2.3; // 44.7..49.3
+    document.body.style.background = 'hsl(' + h.toFixed(2) + ', 8%, ' + l.toFixed(2) + '%)';
+  }
+
+  // ---------- main loop ----------
+  function animate(t) {
+    t = t || 0;
+
+    // pairwise collisions — mass transfer + color bleed + gentle repulsion
+    for (let i = 0; i < shapes.length; i++) {
+      for (let j = i + 1; j < shapes.length; j++) {
+        const a = shapes[i], b = shapes[j];
+        if (a.state === 'dying' || b.state === 'dying') continue;
+        const dx = b.cx - a.cx;
+        const dy = b.cy - a.cy;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 0.0001;
+        const touchDist = a.r + b.r;
+
+        if (dist < touchDist) {
+          const overlap = (touchDist - dist) / touchDist;  // 0..1
+          const flow = overlap * (0.3 + Math.random() * 0.5);
+
+          const donor    = Math.random() < 0.5 ? a : b;
+          const receiver = donor === a ? b : a;
+
+          donor.targetSize    = Math.max(MIN_SIZE, donor.targetSize    - flow);
+          receiver.targetSize = Math.min(MAX_SIZE, receiver.targetSize + flow);
+
+          // color bleed — receiver creeps toward donor's hue over repeated contact
+          const hd = shortestHueDelta(receiver.hue, donor.hue);
+          receiver.hue = wrapHue(receiver.hue + hd * 0.02);
+
+          // gentle repulsion so they don't lock together
+          const pushStrength = overlap * 0.08;
+          const nx = dx / dist, ny = dy / dist;
+          a.vx -= nx * pushStrength;
+          a.vy -= ny * pushStrength;
+          b.vx += nx * pushStrength;
+          b.vy += ny * pushStrength;
+        }
+      }
+    }
+
+    // per-shape update — iterate backward for safe in-loop removal
+    for (let i = shapes.length - 1; i >= 0; i--) {
+      const b = shapes[i];
+      b.age++;
+
+      // ease size toward target — jelly give-and-take
+      b.size += (b.targetSize - b.size) * 0.08;
+
+      // breathing: subtle ±~3.5% per-blob sinusoidal scale
+      const breath = 1 + Math.sin(t * b.breathRate + b.breathPhase) * 0.035;
+      const effSize = b.size * breath;
+      const newW = effSize * (b.aspect > 1 ? b.aspect : 1);
+      const newH = effSize * (b.aspect < 1 ? 1 / b.aspect : 1);
+      if (Math.abs(newW - b.w) > 0.3 || Math.abs(newH - b.h) > 0.3) {
+        b.w = newW; b.h = newH;
+        b.hw = newW / 2; b.hh = newH / 2;
+        b.r  = (newW + newH) / 4;
+        b.el.style.width  = newW + 'px';
+        b.el.style.height = newH + 'px';
+      }
+
+      // throttled background update — only when hue has drifted enough to be worth repainting
+      if (Math.abs(shortestHueDelta(b.renderedHue, b.hue)) > 1.5) {
+        b.el.style.background = hueToBg(b.hue);
+        b.renderedHue = b.hue;
+      }
+
+      // life-state transitions
+      if (b.state === 'spawning') {
+        b.alpha = Math.min(1, b.alpha + 0.022);
+        b.el.style.opacity = b.alpha;
+        if (b.alpha >= 1) b.state = 'alive';
+      } else if (b.state === 'alive') {
+        if (b.size < DEATH_SIZE) {
+          b.smallFrames++;
+          if (b.smallFrames > 70) b.state = 'dying';
+        } else {
+          b.smallFrames = 0;
+        }
+        // stochastic split — probability scales with how far past the threshold the blob is,
+        // so blobs just over SPLIT_SIZE rarely split (they get to BE big for a while)
+        // while the very largest turn over faster
+        if (b.size > SPLIT_SIZE) {
+          const excess = (b.size - SPLIT_SIZE) / (MAX_SIZE - SPLIT_SIZE); // 0..1
+          if (Math.random() < 0.001 + excess * 0.006) {
+            splitBlob(b);
+          }
+        }
+      } else if (b.state === 'dying') {
+        b.alpha = Math.max(0, b.alpha - 0.018);
+        b.el.style.opacity = b.alpha;
+        b.targetSize = Math.max(6, b.targetSize * 0.985);
+        if (b.alpha <= 0.01) {
+          removeShape(b);
+          continue;
+        }
+      }
+
+      // hover attraction
+      if (mouseActive) {
+        const mdx = mouseX - b.cx;
+        const mdy = mouseY - b.cy;
+        const mdist = Math.sqrt(mdx * mdx + mdy * mdy) || 1;
+        const pullR = 280;
+        if (mdist < pullR) {
+          const pull = (1 - mdist / pullR) * 0.045;
+          b.vx += (mdx / mdist) * pull;
+          b.vy += (mdy / mdist) * pull;
+        }
+      }
+
+      // ambient flow-field nudge — composes motion into soft currents
+      const fa = flowAngle(b.cx, b.cy, t);
+      const flowStr = 0.012;
+      b.vx += Math.cos(fa) * flowStr;
+      b.vy += Math.sin(fa) * flowStr;
+
+      // speed regulation — damp over-fast, boost stagnant
+      const speed = Math.sqrt(b.vx * b.vx + b.vy * b.vy);
+      if (speed > b.baseSpeed * 1.3) {
+        b.vx *= 0.975;
+        b.vy *= 0.975;
+      } else if (speed < b.baseSpeed * 0.4 && speed > 0.01) {
+        const boost = (b.baseSpeed * 0.6) / speed;
+        b.vx *= boost;
+        b.vy *= boost;
+      }
+
+      b.cx += b.vx;
+      b.cy += b.vy;
+
+      // wall bounce
+      if (b.cx - b.hw < 0) { b.cx = b.hw;     b.vx = Math.abs(b.vx); }
+      if (b.cx + b.hw > W) { b.cx = W - b.hw; b.vx = -Math.abs(b.vx); }
+      if (b.cy - b.hh < 0) { b.cy = b.hh;     b.vy = Math.abs(b.vy); }
+      if (b.cy + b.hh > H) { b.cy = H - b.hh; b.vy = -Math.abs(b.vy); }
+
+      b.el.style.transform = 'translate(' + (b.cx - b.hw) + 'px,' + (b.cy - b.hh) + 'px)';
+    }
+
+    // population top-up — when thinned by starvation, new drifters arrive
+    if (shapes.length < baseCount && Math.random() < 0.008) {
+      spawnEdgeBlob();
+    }
+
+    // slow background drift
+    driftBg(t);
+
+    requestAnimationFrame(animate);
+  }
+
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>
